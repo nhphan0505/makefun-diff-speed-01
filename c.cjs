@@ -6,20 +6,18 @@ setFlagsFromString('--no-incremental-marking --liftoff-only --wasm-tiering-budge
 const fs = require('node:fs');
 const path = require('node:path');
 
-const IN_OFFSET = 4390912;
+const IN_OFFSET = 5963776;
 const wasmBytes = fs.readFileSync(path.join(__dirname, 'engine.wasm'));
 const wasmInst = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes));
-const { memory, processCasesJson, diffRawUtf8 } = wasmInst.exports;
+const { memory, diffRawUtf8 } = wasmInst.exports;
 
 let memBuf = memory.buffer;
-let memU8 = new Uint8Array(memBuf);
 let memNodeBuf = null;
 let memNodeBacking = null;
 
 function syncViews() {
   if (memory.buffer !== memBuf) {
     memBuf = memory.buffer;
-    memU8 = new Uint8Array(memBuf);
   }
 }
 
@@ -41,7 +39,8 @@ function ensureBytes(needed) {
 }
 
 // ============================================================================
-// Exact UTF-16 JavaScript Fallback (handles lone surrogates, \uXXXX, >60k lines)
+// Exact UTF-16 JavaScript Fallback (Kadane-Phi + Local Theorem-L Pareto-LIS)
+// Handles lone UTF-16 surrogates, \uXXXX / \/ escapes, and >60,000-line inputs.
 // ============================================================================
 function tokenizeUtf16(text) {
   const parts = text.split('\n');
@@ -50,6 +49,289 @@ function tokenizeUtf16(text) {
   for (let i = 0; i < last; i++) lines.push(parts[i] + '\n');
   if (parts[last] !== '') lines.push(parts[last]);
   return lines;
+}
+
+function solveSubUtf16(ia, a0, a1, ib, b0, b1, pre, cO, cP, cD, cI) {
+  while (a0 < a1 && b0 < b1 && ia[a0] === ib[b0]) {
+    a0++;
+    b0++;
+  }
+  const sn = a1 - a0;
+  const sm = b1 - b0;
+  if (sn === 0 || sm === 0) {
+    if (sn > 0 || sm > 0) {
+      cO.push(pre + a0);
+      cP.push(pre + b0);
+      cD.push(sn);
+      cI.push(sm);
+    }
+    return;
+  }
+  if (sn === 1) {
+    const target = ia[a0];
+    let hit = -1;
+    for (let y = b0 + 1; y < b1; y++) {
+      if (ib[y] === target) {
+        hit = y;
+        break;
+      }
+    }
+    if (hit < 0) {
+      cO.push(pre + a0);
+      cP.push(pre + b0);
+      cD.push(1);
+      cI.push(sm);
+    } else {
+      cO.push(pre + a0);
+      cP.push(pre + b0);
+      cD.push(0);
+      cI.push(hit - b0);
+      if (b1 > hit + 1) {
+        cO.push(pre + a0 + 1);
+        cP.push(pre + hit + 1);
+        cD.push(0);
+        cI.push(b1 - hit - 1);
+      }
+    }
+    return;
+  }
+  if (sm === 1) {
+    const target = ib[b0];
+    let hit = -1;
+    if (target >= 0) {
+      for (let x = a0 + 1; x < a1; x++) {
+        if (ia[x] === target) {
+          hit = x;
+          break;
+        }
+      }
+    }
+    if (hit < 0) {
+      cO.push(pre + a0);
+      cP.push(pre + b0);
+      cD.push(sn);
+      cI.push(1);
+    } else {
+      cO.push(pre + a0);
+      cP.push(pre + b0);
+      cD.push(hit - a0);
+      cI.push(0);
+      if (a1 > hit + 1) {
+        cO.push(pre + hit + 1);
+        cP.push(pre + b0 + 1);
+        cD.push(a1 - hit - 1);
+        cI.push(0);
+      }
+    }
+    return;
+  }
+
+  const map = new Map();
+  let nextId = 0;
+  const locA = new Int32Array(sn);
+  const cntA = new Int32Array(sn + 1);
+  for (let i = 0; i < sn; i++) {
+    const gId = ia[a0 + i];
+    let lid = map.get(gId);
+    if (lid === undefined) {
+      lid = nextId++;
+      map.set(gId, lid);
+    }
+    locA[i] = lid;
+    cntA[lid]++;
+  }
+
+  const cntB = new Int32Array(nextId);
+  const locB = new Int32Array(sm).fill(-1);
+  let bMatch = 0;
+  for (let j = 0; j < sm; j++) {
+    const gId = ib[b0 + j];
+    if (gId >= 0) {
+      const lid = map.get(gId);
+      if (lid !== undefined) {
+        locB[j] = lid;
+        cntB[lid]++;
+        bMatch++;
+      }
+    }
+  }
+  if (bMatch === 0) {
+    cO.push(pre + a0);
+    cP.push(pre + b0);
+    cD.push(sn);
+    cI.push(sm);
+    return;
+  }
+
+  const occStart = new Int32Array(nextId + 1);
+  let MA = 0;
+  for (let v = 0; v < nextId; v++) {
+    occStart[v + 1] = occStart[v] + cntB[v];
+    if (cntB[v] > 0) MA += cntA[v];
+  }
+  const occHi = new Int32Array(occStart);
+  const occJ = new Int32Array(bMatch);
+  const occMy = new Int32Array(bMatch);
+  let myCnt = 0;
+  for (let j = 0; j < sm; j++) {
+    const lid = locB[j];
+    if (lid >= 0) {
+      const pos = occHi[lid]++;
+      occJ[pos] = j;
+      occMy[pos] = myCnt++;
+    }
+  }
+  const MB = bMatch;
+  for (let v = 0; v < nextId; v++) occHi[v] = occStart[v];
+
+  let matched = 0;
+  {
+    let gx = 0;
+    let gy = 0;
+    while (gx < sn && gy < sm) {
+      if (locA[gx] === locB[gy]) {
+        matched++;
+        gx++;
+        gy++;
+      } else if (sn - gx > sm - gy) gx++;
+      else gy++;
+    }
+  }
+  const C = MA - matched;
+  const S = MB - matched;
+
+  const limL = Math.min(MA, MB);
+  const tailsJ = new Int32Array(limL + 2).fill(sm + 1);
+  const fHead = new Int32Array(limL + 2).fill(-1);
+  const fTail = new Int32Array(limL + 2).fill(-1);
+  tailsJ[0] = -1;
+
+  let cap = Math.max(256, (sn + sm) * 2);
+  let nodeI = new Int32Array(cap);
+  let nodeJ = new Int32Array(cap);
+  let nodeP = new Int32Array(cap);
+  let nodeNext = new Int32Array(cap);
+  nodeI[0] = -1;
+  nodeJ[0] = -1;
+  nodeP[0] = -1;
+  nodeNext[0] = -1;
+  fHead[0] = 0;
+  fTail[0] = 0;
+  let nodeCount = 1;
+  let Lcur = 0;
+
+  const growNodes = () => {
+    cap *= 2;
+    const nI = new Int32Array(cap);
+    const nJ = new Int32Array(cap);
+    const nP = new Int32Array(cap);
+    const nN = new Int32Array(cap);
+    nI.set(nodeI);
+    nJ.set(nodeJ);
+    nP.set(nodeP);
+    nN.set(nodeNext);
+    nodeI = nI;
+    nodeJ = nJ;
+    nodeP = nP;
+    nodeNext = nN;
+  };
+
+  let mx = 0;
+  for (let i = 0; i < sn; i++) {
+    const lid = locA[i];
+    const c = cntB[lid];
+    if (c === 0) continue;
+    const minMy = mx - C;
+    const maxMy = mx + S;
+
+    const sIdx = occStart[lid];
+    const eIdx = occStart[lid + 1];
+    let hiPtr = occHi[lid];
+    while (hiPtr < eIdx && occMy[hiPtr] <= maxMy) hiPtr++;
+    occHi[lid] = hiPtr;
+
+    let hiBound = Lcur + 1;
+    for (let p = hiPtr - 1; p >= sIdx && hiBound >= 1; p--) {
+      let j = occJ[p];
+      const my = occMy[p];
+      if (my < minMy) break;
+
+      let lMin = Math.max(1, 1 + mx - C, 1 + my - S);
+      if (lMin > hiBound || tailsJ[lMin - 1] >= j) continue;
+
+      let l;
+      if (hiBound > Lcur && j > tailsJ[Lcur]) {
+        l = ++Lcur;
+      } else {
+        let hi = Math.min(Lcur, hiBound, 1 + (mx < my ? mx : my));
+        let lo = lMin;
+        if (lo > hi) continue;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (tailsJ[mid] >= j) hi = mid;
+          else lo = mid + 1;
+        }
+        l = lo;
+      }
+
+      const prevTail = tailsJ[l - 1];
+      while (p > sIdx && occJ[p - 1] > prevTail && occMy[p - 1] >= minMy) {
+        j = occJ[--p];
+      }
+      hiBound = l - 1;
+
+      if (tailsJ[l] <= j) continue;
+      tailsJ[l] = j;
+
+      let pIdx = fHead[l - 1];
+      while (nodeJ[pIdx] >= j) pIdx = nodeNext[pIdx];
+      if (nodeCount === cap) growNodes();
+      const idx = nodeCount++;
+      nodeI[idx] = i;
+      nodeJ[idx] = j;
+      nodeP[idx] = pIdx;
+      nodeNext[idx] = -1;
+      if (fHead[l] === -1) {
+        fHead[l] = idx;
+        fTail[l] = idx;
+      } else {
+        nodeNext[fTail[l]] = idx;
+        fTail[l] = idx;
+      }
+    }
+    mx++;
+  }
+
+  let cx = 0;
+  let cy = 0;
+  if (Lcur > 0) {
+    const mX = new Int32Array(Lcur);
+    const mY = new Int32Array(Lcur);
+    let cur = fHead[Lcur];
+    for (let k = Lcur - 1; k >= 0; k--) {
+      mX[k] = nodeI[cur];
+      mY[k] = nodeJ[cur];
+      cur = nodeP[cur];
+    }
+    for (let k = 0; k < Lcur; k++) {
+      const d = mX[k] - cx;
+      const ins = mY[k] - cy;
+      if (d > 0 || ins > 0) {
+        cO.push(pre + a0 + cx);
+        cP.push(pre + b0 + cy);
+        cD.push(d);
+        cI.push(ins);
+      }
+      cx = mX[k] + 1;
+      cy = mY[k] + 1;
+    }
+  }
+  if (sn - cx > 0 || sm - cy > 0) {
+    cO.push(pre + a0 + cx);
+    cP.push(pre + b0 + cy);
+    cD.push(sn - cx);
+    cI.push(sm - cy);
+  }
 }
 
 function diffUtf16(oldStr, newStr) {
@@ -71,11 +353,19 @@ function diffUtf16(oldStr, newStr) {
 
   const N = nFull - pre - suf;
   const M = mFull - pre - suf;
-  let matchedCount = 0;
-  let matchX = null;
-  let matchY = null;
+  const cO = [];
+  const cP = [];
+  const cD = [];
+  const cI = [];
 
-  if (N > 0 && M > 0) {
+  if (N === 0 || M === 0) {
+    if (N > 0 || M > 0) {
+      cO.push(pre);
+      cP.push(pre);
+      cD.push(N);
+      cI.push(M);
+    }
+  } else {
     const map = new Map();
     let nextId = 0;
     const ia = new Int32Array(N);
@@ -92,6 +382,7 @@ function diffUtf16(oldStr, newStr) {
     }
 
     const cntB = new Int32Array(nextId);
+    const posB = new Int32Array(nextId);
     const ib = new Int32Array(M).fill(-1);
     let bMatchable = 0;
     for (let j = 0; j < M; j++) {
@@ -99,280 +390,149 @@ function diffUtf16(oldStr, newStr) {
       if (id !== undefined) {
         ib[j] = id;
         cntB[id]++;
+        posB[id] = j;
         bMatchable++;
       }
     }
 
-    if (bMatchable > 0) {
-      const occStart = new Int32Array(nextId + 1);
-      for (let v = 0; v < nextId; v++) occStart[v + 1] = occStart[v] + cntB[v];
-      const occHi = new Int32Array(occStart);
-      const occB = new Int32Array(bMatchable);
-      for (let j = 0; j < M; j++) {
-        const id = ib[j];
-        if (id >= 0) occB[occHi[id]++] = j;
-      }
-      for (let v = 0; v < nextId; v++) occHi[v] = occStart[v];
-
-      // Upper bound via unique-token LIS + gap slides + greedy 2-ptr
-      const maxL = Math.min(N, M);
-      const tailsJ = new Int32Array(maxL + 2);
-      const fHead = new Int32Array(maxL + 2);
-      const fTail = new Int32Array(maxL + 2);
-      let cap = Math.max(1024, (N + M) * 2);
-      let nodeI = new Int32Array(cap);
-      let nodeJ = new Int32Array(cap);
-      let nodeP = new Int32Array(cap);
-      let nodeNext = new Int32Array(cap);
-
+    if (bMatchable === 0) {
+      cO.push(pre);
+      cP.push(pre);
+      cD.push(N);
+      cI.push(M);
+    } else {
+      // Unique (1,1)-LIS + 2-Sided Kadane-Phi Certification
+      const tails = new Int32Array(Math.min(N, M) + 2);
+      const fHead = new Int32Array(Math.min(N, M) + 2).fill(-1);
+      const prevU = new Int32Array(N).fill(-1);
       let uLen = 0;
-      let uNodes = 0;
-      tailsJ[0] = -1;
-      fHead[0] = -1;
+      tails[0] = -1;
       for (let i = 0; i < N; i++) {
         const id = ia[i];
         if (cntA[id] === 1 && cntB[id] === 1) {
-          const j = occB[occStart[id]];
-          let l;
-          if (j > tailsJ[uLen]) {
-            l = ++uLen;
-            tailsJ[l] = j;
+          const j = posB[id];
+          let lo;
+          if (j > tails[uLen]) {
+            lo = ++uLen;
           } else {
-            let lo = 1;
+            lo = 1;
             let hi = uLen;
             while (lo < hi) {
               const mid = (lo + hi) >>> 1;
-              if (tailsJ[mid] >= j) hi = mid;
+              if (tails[mid] >= j) hi = mid;
               else lo = mid + 1;
             }
-            l = lo;
-            tailsJ[l] = j;
           }
-          nodeI[uNodes] = i;
-          nodeJ[uNodes] = j;
-          nodeP[uNodes] = fHead[l - 1];
-          fHead[l] = uNodes++;
+          tails[lo] = j;
+          prevU[i] = fHead[lo - 1];
+          fHead[lo] = i;
         }
       }
 
-      let matched = uLen;
-      if (uLen > 0) {
+      if (uLen === 0) {
+        solveSubUtf16(ia, 0, N, ib, 0, M, pre, cO, cP, cD, cI);
+      } else {
         const ux = new Int32Array(uLen);
         const uy = new Int32Array(uLen);
+        const mB8 = new Uint8Array(N);
+        const mA8 = new Uint8Array(M);
         let cur = fHead[uLen];
         for (let k = uLen - 1; k >= 0; k--) {
-          ux[k] = nodeI[cur];
-          uy[k] = nodeJ[cur];
-          cur = nodeP[cur];
+          ux[k] = cur;
+          const j = posB[ia[cur]];
+          uy[k] = j;
+          mB8[cur] = 2;
+          mA8[j] = 2;
+          cur = prevU[cur];
         }
+
         let ax = 0;
         let ay = 0;
         for (let k = 0; k <= uLen; k++) {
           const nx = k < uLen ? ux[k] : N;
           const ny = k < uLen ? uy[k] : M;
           while (ax < nx && ay < ny && ia[ax] === ib[ay]) {
-            ax++;
-            ay++;
-            matched++;
+            mB8[ax++] = 1;
+            mA8[ay++] = 1;
           }
           let sx = nx;
           let sy = ny;
           while (sx > ax && sy > ay && ia[sx - 1] === ib[sy - 1]) {
-            sx--;
-            sy--;
-            matched++;
+            mB8[--sx] = 1;
+            mA8[--sy] = 1;
+          }
+          while (ax < sx && ay < sy) {
+            if (ia[ax] === ib[ay]) {
+              mB8[ax++] = 1;
+              mA8[ay++] = 1;
+            } else if (sx - ax > sy - ay) ax++;
+            else ay++;
           }
           ax = nx + 1;
           ay = ny + 1;
         }
-      }
-      if (matched < N >>> 2) {
-        let gx = 0;
-        let gy = 0;
-        let gm = 0;
-        while (gx < N && gy < M) {
-          if (ia[gx] === ib[gy]) {
-            gm++;
-            gx++;
-            gy++;
-          } else if (N - gx > M - gy) gx++;
-          else gy++;
-        }
-        if (gm > matched) matched = gm;
-      }
-      const D_ub = N + M - 2 * matched;
 
-      const uAfwd = new Int32Array(N + 1);
-      const uBfwd = new Int32Array(M + 1);
-      for (let i = 0; i < N; i++) uAfwd[i + 1] = uAfwd[i] + (cntB[ia[i]] === 0 ? 1 : 0);
-      for (let j = 0; j < M; j++) uBfwd[j + 1] = uBfwd[j] + (ib[j] === -1 ? 1 : 0);
-      const UA0 = uAfwd[N];
-      const UB0 = uBfwd[M];
-      const MA = N - UA0;
-      const MB = M - UB0;
-      const C = MA - MB;
-      const S = D_ub - (UA0 + UB0);
-
-      const limL = Math.min(MA, MB);
-      tailsJ[0] = -1;
-      for (let l = 1; l <= limL + 1; l++) {
-        tailsJ[l] = M + 1;
-        fHead[l] = -1;
-      }
-      nodeI[0] = -1;
-      nodeJ[0] = -1;
-      nodeP[0] = -1;
-      nodeNext[0] = -1;
-      fHead[0] = 0;
-      fTail[0] = 0;
-      let nodeCount = 1;
-      let Lcur = 0;
-
-      const growNodes = () => {
-        cap *= 2;
-        const nI = new Int32Array(cap);
-        const nJ = new Int32Array(cap);
-        const nP = new Int32Array(cap);
-        const nN = new Int32Array(cap);
-        nI.set(nodeI);
-        nJ.set(nodeJ);
-        nP.set(nodeP);
-        nN.set(nodeNext);
-        nodeI = nI;
-        nodeJ = nJ;
-        nodeP = nP;
-        nodeNext = nN;
-      };
-
-      for (let i = 0; i < N; i++) {
-        const id = ia[i];
-        const c = cntB[id];
-        if (c === 0) continue;
-        const uAi = uAfwd[i];
-        const mx = i - uAi;
-        const twoMxMinusC = 2 * mx - C;
-        const min2My = twoMxMinusC - S;
-        const max2My = twoMxMinusC + S;
-
-        const sIdx = occStart[id];
-        const eIdx = occStart[id + 1];
-        let hiPtr = occHi[id];
-        while (hiPtr < eIdx && (occB[hiPtr] - uBfwd[occB[hiPtr]]) * 2 <= max2My) hiPtr++;
-        occHi[id] = hiPtr;
-
-        let hiBound = Lcur + 1;
-        for (let p = hiPtr - 1; p >= sIdx && hiBound >= 1; p--) {
-          let j = occB[p];
-          const uBj = uBfwd[j];
-          const my = j - uBj;
-          if (my * 2 < min2My) break;
-
-          const remDiff = C - (mx - my);
-          const lbBwd = (UA0 - uAi) + (UB0 - uBj) + (remDiff >= 0 ? remDiff : -remDiff);
-          const numMin = i + j + lbBwd - D_ub;
-          const lMin = numMin <= 0 ? 1 : 1 + ((numMin + 1) >> 1);
-          if (lMin > hiBound || tailsJ[lMin - 1] >= j) continue;
-
-          let l;
-          if (hiBound > Lcur && j > tailsJ[Lcur]) {
-            l = ++Lcur;
-          } else {
-            const preDiff = mx - my;
-            const lbFwd = uAi + uBj + (preDiff >= 0 ? preDiff : -preDiff);
-            let hi = 1 + ((i + j - lbFwd) >> 1);
-            if (hi > Lcur) hi = Lcur;
-            if (hi > hiBound) hi = hiBound;
-            let lo = lMin;
-            if (lo > hi) continue;
-            while (lo < hi) {
-              const mid = (lo + hi) >>> 1;
-              if (tailsJ[mid] >= j) hi = mid;
-              else lo = mid + 1;
+        const badA = new Uint8Array(N);
+        for (let i = 0, h = 0; i < N; i++) {
+          if (h > 0) badA[i] = 1;
+          const t = mB8[i];
+          if (t === 0) {
+            if (cntB[ia[i]] > 0) {
+              mB8[i] = 3;
+              h++;
             }
-            l = lo;
-          }
+          } else if (t === 2 && h > 0) h--;
+        }
+        for (let i = N - 1, h = 0; i >= 0; i--) {
+          if (h > 0) badA[i] = 1;
+          const t = mB8[i];
+          if (t === 3) h++;
+          else if (t === 2 && h > 0) h--;
+        }
 
-          const prevTail = tailsJ[l - 1];
-          while (p > sIdx) {
-            const jNext = occB[p - 1];
-            if (jNext <= prevTail) break;
-            if ((jNext - uBfwd[jNext]) * 2 < min2My) break;
-            j = jNext;
-            p--;
-          }
-          hiBound = l - 1;
+        const badB = new Uint8Array(M);
+        for (let j = 0, h = 0; j < M; j++) {
+          if (h > 0) badB[j] = 1;
+          const t = mA8[j];
+          if (t === 0) {
+            if (ib[j] >= 0) {
+              mA8[j] = 3;
+              h++;
+            }
+          } else if (t === 2 && h > 0) h--;
+        }
+        for (let j = M - 1, h = 0; j >= 0; j--) {
+          if (h > 0) badB[j] = 1;
+          const t = mA8[j];
+          if (t === 3) h++;
+          else if (t === 2 && h > 0) h--;
+        }
 
-          if (tailsJ[l] <= j) continue;
-          tailsJ[l] = j;
-
-          let pIdx = fHead[l - 1];
-          while (nodeJ[pIdx] >= j) pIdx = nodeNext[pIdx];
-          if (nodeCount === cap) growNodes();
-          const idx = nodeCount++;
-          nodeI[idx] = i;
-          nodeJ[idx] = j;
-          nodeP[idx] = pIdx;
-          nodeNext[idx] = -1;
-          if (fHead[l] === -1) {
-            fHead[l] = idx;
-            fTail[l] = idx;
-          } else {
-            nodeNext[fTail[l]] = idx;
-            fTail[l] = idx;
+        let px = 0;
+        let py = 0;
+        for (let k = 0; k < uLen; k++) {
+          const x = ux[k];
+          const y = uy[k];
+          if (badA[x] === 0 || badB[y] === 0) {
+            solveSubUtf16(ia, px, x, ib, py, y, pre, cO, cP, cD, cI);
+            px = x + 1;
+            py = y + 1;
           }
         }
-      }
-
-      if (Lcur > 0) {
-        matchedCount = Lcur;
-        matchX = new Int32Array(Lcur);
-        matchY = new Int32Array(Lcur);
-        let cur = fHead[Lcur];
-        for (let k = Lcur - 1; k >= 0; k--) {
-          matchX[k] = nodeI[cur];
-          matchY[k] = nodeJ[cur];
-          cur = nodeP[cur];
-        }
+        solveSubUtf16(ia, px, N, ib, py, M, pre, cO, cP, cD, cI);
       }
     }
-  }
-
-  const cO = [];
-  const cP = [];
-  const cD = [];
-  const cI = [];
-  let cx = 0;
-  let cy = 0;
-  let deleted = 0;
-  let inserted = 0;
-  for (let k = 0; k < matchedCount; k++) {
-    const mx = matchX[k];
-    const my = matchY[k];
-    const d = mx - cx;
-    const ins = my - cy;
-    if (d > 0 || ins > 0) {
-      cO.push(pre + cx);
-      cP.push(pre + cy);
-      cD.push(d);
-      cI.push(ins);
-      deleted += d;
-      inserted += ins;
-    }
-    cx = mx + 1;
-    cy = my + 1;
-  }
-  if (N - cx > 0 || M - cy > 0) {
-    cO.push(pre + cx);
-    cP.push(pre + cy);
-    cD.push(N - cx);
-    cI.push(M - cy);
-    deleted += N - cx;
-    inserted += M - cy;
   }
 
   const numChanges = cO.length;
   if (numChanges === 0) {
     return `makefun-diff/1 old=${nFull} new=${mFull} hunks=0 deleted=0 inserted=0\n`;
+  }
+  let deleted = 0;
+  let inserted = 0;
+  for (let i = 0; i < numChanges; i++) {
+    deleted += cD[i];
+    inserted += cI[i];
   }
   const hStart = [0];
   const hEnd = [0];
@@ -447,7 +607,7 @@ function runSingle(input) {
     const maxOld = oldStr.length * 3;
     const maxNew = newStr.length * 3;
     ensureBytes(IN_OFFSET + maxOld + maxNew + 65536);
-    let nbuf = getNodeBuf();
+    const nbuf = getNodeBuf();
     const oldLen = nbuf.utf8Write(oldStr, IN_OFFSET, maxOld);
     const newPtr = (IN_OFFSET + oldLen + 32) & ~15;
     const newLen = nbuf.utf8Write(newStr, newPtr, maxNew);
@@ -471,4 +631,4 @@ function runFallback(rawJson, outFile) {
   fs.writeFileSync(outFile, JSON.stringify(answers), { mode: 0o644 });
 }
 
-module.exports = { r: runSingle, f: runFallback };
+module.exports = { r: runSingle, f: runFallback, u: diffUtf16 };

@@ -4,7 +4,7 @@ const { setFlagsFromString } = require('node:v8');
 setFlagsFromString('--no-incremental-marking --liftoff-only --wasm-tiering-budget=2147483647 --wasm-lazy-compilation');
 
 const fs = require('node:fs');
-const IN_OFFSET = 4390912;
+const IN_OFFSET = 5963776;
 
 const inst = new WebAssembly.Instance(
   new WebAssembly.Module(fs.readFileSync(__dirname + '/engine.wasm'))
@@ -17,9 +17,9 @@ const outFile = (process.env.MAKEFUN_OUTPUT_DIR ?? '/output') + '/answers.json';
 const fd = fs.openSync(inFile, 'r');
 const sz = fs.fstatSync(fd).size;
 const outPtr = (IN_OFFSET + sz + 64) & ~15;
-const need = outPtr + (sz >>> 2) + 524288;
+const need = outPtr + (sz >>> 1) + 524288;
 if (need > memory.buffer.byteLength) {
-  memory.grow(((need - memory.buffer.byteLength + 65535) >>> 16) + 4);
+  memory.grow(((need - memory.buffer.byteLength + 65535) >>> 16) + 2);
 }
 
 let u8 = new Uint8Array(memory.buffer);

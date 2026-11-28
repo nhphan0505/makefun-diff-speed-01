@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/diff-speed-01-run-20261126/nhphan0505/makefun-diff-speed-01/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 [![reward](https://make.fun/badge/diff-speed-01-run-20261126/nhphan0505/makefun-diff-speed-01/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 
-Zero-copy SIMD128 WebAssembly exact drop-in replacement for `makefun-diff 1.0.0`, combining direct raw-JSON line scanning & patch emission with a 4-byte packed L2 epoch hash table, SIMD128 block-sync probing, and Direct-j Run-Collapsed Theorem-L Pareto-LIS (`engine.wasm` compiled from dependency-free `build-wasm.mjs`).
+Zero-copy SIMD128 WebAssembly exact drop-in replacement for `makefun-diff 1.0.0`, combining a 32B combined-bitmask raw-JSON line scanner & wild-copy patch emitter with an 8-byte interleaved L2 epoch hash table, 64B contiguous SIMD byte-stream block-sync, exact 2-sided Kadane-Phi bridge certification, and local Run-Collapsed Theorem-L Pareto-LIS (`engine.wasm` compiled from dependency-free `build-wasm.mjs`).
 
 ## Run it
 
